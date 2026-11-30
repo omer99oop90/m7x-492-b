@@ -67,7 +67,6 @@ class LockScreenGameActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        isRunning = true
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
@@ -85,10 +84,21 @@ class LockScreenGameActivity : ComponentActivity() {
             GameForMyWordsTheme(darkTheme = darkMode) {
                 LockScreenGameRoot(
                     reloadTrigger = reloadTrigger,
+                    isDark = darkMode,
                     onClose = { finish() }
                 )
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        isVisible = true
+    }
+
+    override fun onStop() {
+        isVisible = false
+        super.onStop()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -97,14 +107,9 @@ class LockScreenGameActivity : ComponentActivity() {
         reloadTrigger++
     }
 
-    override fun onDestroy() {
-        isRunning = false
-        super.onDestroy()
-    }
-
     companion object {
         @Volatile
-        var isRunning: Boolean = false
+        var isVisible: Boolean = false
     }
 }
 
@@ -520,6 +525,7 @@ class LockScreenGameViewModel(application: Application) : AndroidViewModel(appli
 @Composable
 fun LockScreenGameRoot(
     reloadTrigger: Int,
+    isDark: Boolean,
     onClose: () -> Unit,
     viewModel: LockScreenGameViewModel = viewModel()
 ) {
@@ -533,6 +539,7 @@ fun LockScreenGameRoot(
 
     LockScreenGameContent(
         uiState = uiState,
+        isDark = isDark,
         onClose = onClose,
         onNextRandomWord = {
             viewModel.cancelAutoClose()
@@ -551,6 +558,7 @@ fun LockScreenGameRoot(
 @Composable
 fun LockScreenGameContent(
     uiState: LockScreenGameState,
+    isDark: Boolean,
     onClose: () -> Unit,
     onNextRandomWord: () -> Unit,
     onPlaySound: () -> Unit,
@@ -560,7 +568,6 @@ fun LockScreenGameContent(
     onUseHint: () -> Unit,
     onResetWord: () -> Unit
 ) {
-    val isDark = isSystemInDarkTheme()
     val primary = MaterialTheme.colorScheme.primary
     val bgBrush = Brush.verticalGradient(
         colors = if (isDark) {

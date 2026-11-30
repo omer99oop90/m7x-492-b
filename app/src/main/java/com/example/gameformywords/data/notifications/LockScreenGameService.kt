@@ -1,5 +1,6 @@
 package com.example.gameformywords.data.notifications
 
+import android.app.ActivityOptions
 import android.app.KeyguardManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -26,6 +27,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Foreground service that listens for screen-on events while the device is locked
@@ -38,13 +40,25 @@ class LockScreenGameService : Service() {
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action != Intent.ACTION_SCREEN_ON) return
+            when (intent.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    lastLaunchTimeMs = 0L
+                    return
+                }
+                Intent.ACTION_USER_PRESENT -> {
+                    val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    nm?.cancel(LOCK_GAME_NOTIFICATION_ID)
+                    return
+                }
+                Intent.ACTION_SCREEN_ON -> Unit
+                else -> return
+            }
 
             val keyguardManager = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
             if (keyguardManager?.isKeyguardLocked != true) return
 
             val now = System.currentTimeMillis()
-            if (LockScreenGameActivity.isRunning || (now - lastLaunchTimeMs) < 3000L) return
+            if (LockScreenGameActivity.isVisible || (now - lastLaunchTimeMs) < 3000L) return
 
             serviceScope.launch {
                 val prefs = GameSettingsRepository(applicationContext).lockScreenPreferencesFlow.first()
@@ -60,7 +74,9 @@ class LockScreenGameService : Service() {
                 if (!hasWords) return@launch
 
                 lastLaunchTimeMs = System.currentTimeMillis()
-                launchLockScreenGame(applicationContext)
+                withContext(Dispatchers.Main) {
+                    launchLockScreenGame(applicationContext)
+                }
             }
         }
     }
@@ -69,7 +85,11 @@ class LockScreenGameService : Service() {
         super.onCreate()
         createNotificationChannels()
         startAsForeground()
-        val filter = IntentFilter(Intent.ACTION_SCREEN_ON)
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
         ContextCompat.registerReceiver(
             this,
             screenReceiver,
@@ -142,11 +162,21 @@ class LockScreenGameService : Service() {
         }
 
         // Fallback via full-screen notification if overlay permission is not granted
+        val optionsBundle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ActivityOptions.makeBasic()
+                .setPendingIntentBackgroundActivityStartMode(
+                    ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                )
+                .toBundle()
+        } else {
+            null
+        }
         val fullScreenPendingIntent = PendingIntent.getActivity(
             context,
             2002,
             gameIntent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            optionsBundle
         )
         val notification = NotificationCompat.Builder(context, LOCK_GAME_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_game_edu)
