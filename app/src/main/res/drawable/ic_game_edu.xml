@@ -1,0 +1,44 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="120dp"
+    android:height="120dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+
+    <!-- Main Body with subtle gradient effect using two paths -->
+    <path
+        android:fillColor="#F3E8FF"
+        android:pathData="M6,7C3.24,7 1,9 1,12V16C1,17.66 2.34,19 4,19C4.83,19 5.58,18.66 6.12,18.12L8,16.24H16L17.88,18.12C18.42,18.66 19.17,19 20,19C21.66,19 23,17.66 23,16V12C23,9 20.76,7 18,7H6Z"/>
+
+    <!-- Inner Detail / Shadow for depth -->
+    <path
+        android:fillColor="#8B5CF6"
+        android:pathData="M18,8H6C4.34,8 3,9.34 3,11V15C3,15.55 3.45,16 4,16H20C20.55,16 21,15.55 21,15V11C21,9.34 19.66,8 18,8Z"
+        android:fillAlpha="0.1"/>
+
+    <!-- Left D-Pad - Multi-directional look -->
+    <path
+        android:fillColor="#7C3AED"
+        android:pathData="M7,11.5H6V12.5H5V11.5H4V10.5H5V9.5H6V10.5H7V11.5Z"/>
+
+    <!-- Right Action Buttons - Colored for "Play" feel -->
+    <path
+        android:fillColor="#EC4899"
+        android:pathData="M18,10A1,1 0,1 1,18,12A1,1 0,1 1,18,10Z"/> <!-- Pink -->
+    <path
+        android:fillColor="#3B82F6"
+        android:pathData="M20,11.5A1,1 0,1 1,20,13.5A1,1 0,1 1,20,11.5Z"/> <!-- Blue -->
+    <path
+        android:fillColor="#10B981"
+        android:pathData="M16,11.5A1,1 0,1 1,16,13.5A1,1 0,1 1,16,11.5Z"/> <!-- Green -->
+    <path
+        android:fillColor="#F59E0B"
+        android:pathData="M18,13A1,1 0,1 1,18,15A1,1 0,1 1,18,13Z"/> <!-- Yellow -->
+
+    <!-- Educational Symbol in Center - Graduation Cap Style -->
+    <path
+        android:fillColor="#5B21B6"
+        android:pathData="M12,9L8,11L12,13L16,11L12,9Z"/>
+    <path
+        android:fillColor="#5B21B6"
+        android:pathData="M9.5,11.5V13C9.5,13.5 10.5,14 12,14C13.5,14 14.5,13.5 14.5,13V11.5L12,12.5L9.5,11.5Z"/>
+</vector>

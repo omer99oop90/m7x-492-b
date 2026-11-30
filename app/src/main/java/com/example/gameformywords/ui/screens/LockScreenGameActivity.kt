@@ -1,0 +1,986 @@
+package com.example.gameformywords.ui.screens
+
+import android.app.Application
+import android.content.Intent
+import android.os.Build
+import android.os.Bundle
+import android.speech.tts.TextToSpeech
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.gameformywords.R
+import com.example.gameformywords.data.repository.GameSettingsRepository
+import com.example.gameformywords.ui.theme.BrandYellow
+import com.example.gameformywords.ui.theme.GameForMyWordsTheme
+import com.example.gameformywords.ui.utils.CurrencyManager
+import com.example.gameformywords.ui.utils.LevelStorageHelper
+import com.example.gameformywords.ui.utils.SoundEffectsManager
+import com.example.gameformywords.ui.utils.StreakManager
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.util.Locale
+
+class LockScreenGameActivity : ComponentActivity() {
+
+    private var reloadTrigger by mutableIntStateOf(0)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        isRunning = true
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+        } else {
+            @Suppress("DEPRECATION")
+            window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)
+        }
+
+        enableEdgeToEdge()
+
+        setContent {
+            val repository = remember { GameSettingsRepository(applicationContext) }
+            val darkMode by repository.darkModeFlow.collectAsStateWithLifecycle(initialValue = false)
+
+            GameForMyWordsTheme(darkTheme = darkMode) {
+                LockScreenGameRoot(
+                    reloadTrigger = reloadTrigger,
+                    onClose = { finish() }
+                )
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        reloadTrigger++
+    }
+
+    override fun onDestroy() {
+        isRunning = false
+        super.onDestroy()
+    }
+
+    companion object {
+        @Volatile
+        var isRunning: Boolean = false
+    }
+}
+
+enum class LockGameMode(val id: String, val arabicTitle: String) {
+    CHOICE("choice", "اختر المعنى الصحيح"),
+    AUDIO_CHOICE("audio_choice", "استمع واختر المعنى"),
+    DEFINITION("definition", "تخمين الكلمة"),
+    SPELLING("spelling", "اسمع واكتب")
+}
+
+data class LockScreenGameState(
+    val isLoading: Boolean = true,
+    val hasWord: Boolean = false,
+    val mode: LockGameMode = LockGameMode.CHOICE,
+    val listName: String = "",
+    val englishWord: String = "",
+    val arabicMeaning: String = "",
+    val definition: String = "",
+    // Choice / AudioChoice
+    val options: List<String> = emptyList(),
+    val correctOption: String = "",
+    val selectedOption: String? = null,
+    // Spelling / Definition
+    val wordLength: Int = 0,
+    val userAnswer: List<String> = emptyList(),
+    val shuffledLetters: List<LetterInfo> = emptyList(),
+    val revealedIndices: Set<Int> = emptySet(),
+    // Status
+    val isAnswered: Boolean = false,
+    val isCorrect: Boolean? = null,
+    val coinsEarned: Int = 0,
+    val coins: Int = 0,
+    val feedbackMessage: String? = null
+)
+
+class LockScreenGameViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val context = application.applicationContext
+    private val repository = GameSettingsRepository(context)
+    private val currencyManager = CurrencyManager(context)
+    private val soundManager = SoundEffectsManager(context)
+
+    private val _uiState = MutableStateFlow(LockScreenGameState(coins = currencyManager.getCoins()))
+    val uiState: StateFlow<LockScreenGameState> = _uiState.asStateFlow()
+
+    private var tts: TextToSpeech? = null
+    private var isTtsReady = false
+    private var pendingAutoSpeakWord: String? = null
+    private var autoCloseJob: Job? = null
+
+    private var pronounceOnCorrect = true
+    private var pronounceOnStart = false
+    private var selectedDifficulty = "BEGINNER"
+
+    init {
+        tts = TextToSpeech(context) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                tts?.language = Locale.US
+                isTtsReady = true
+                pendingAutoSpeakWord?.let { word ->
+                    pendingAutoSpeakWord = null
+                    speak(word)
+                }
+            }
+        }
+        loadRandomWordGame()
+    }
+
+    fun loadRandomWordGame() {
+        autoCloseJob?.cancel()
+        viewModelScope.launch {
+            val lockPrefs = repository.lockScreenPreferencesFlow.first()
+            val learnPrefs = repository.learningPreferencesFlow.first()
+
+            pronounceOnCorrect = learnPrefs.pronounceOnCorrect
+            pronounceOnStart = learnPrefs.pronounceOnStart
+            selectedDifficulty = learnPrefs.selectedDifficulty
+            soundManager.setSettings(learnPrefs.soundEnabled, learnPrefs.volume)
+
+            val allLists = LevelStorageHelper.loadUserLists(context)
+            val candidateLists = allLists.filter { list ->
+                list.words.isNotEmpty() &&
+                    (lockPrefs.selectedListName == "ALL" || list.name.trim() == lockPrefs.selectedListName.trim())
+            }.ifEmpty { allLists.filter { it.words.isNotEmpty() } }
+
+            if (candidateLists.isEmpty()) {
+                _uiState.update {
+                    it.copy(isLoading = false, hasWord = false, coins = currencyManager.getCoins())
+                }
+                return@launch
+            }
+
+            val chosenList = candidateLists.random()
+            val chosenWordData = chosenList.words.random()
+
+            val english = (chosenWordData.data[chosenList.englishKey] ?: "").trim()
+            val arabic = (chosenWordData.data[chosenList.arabicKey] ?: "").trim()
+            val definition = (chosenWordData.data[chosenList.definitionKey] ?: "").trim()
+
+            val cleanSpellingTarget = english.uppercase().filter { it.isLetter() }
+
+            val validModes = buildList {
+                if (english.isNotEmpty() && (arabic.isNotEmpty() || definition.isNotEmpty())) {
+                    add(LockGameMode.CHOICE)
+                }
+                if (english.isNotEmpty() && arabic.isNotEmpty()) {
+                    add(LockGameMode.AUDIO_CHOICE)
+                }
+                if (cleanSpellingTarget.length >= 2) {
+                    add(LockGameMode.SPELLING)
+                    if (definition.isNotEmpty()) {
+                        add(LockGameMode.DEFINITION)
+                    }
+                }
+            }
+
+            val filteredModes = validModes.filter { it.id in lockPrefs.allowedGameTypes }
+            val chosenMode = (filteredModes.ifEmpty { validModes }).randomOrNull() ?: LockGameMode.CHOICE
+
+            val allPoolWords = candidateLists.flatMap { list ->
+                list.words.map { w ->
+                    Triple(
+                        (w.data[list.englishKey] ?: "").trim(),
+                        (w.data[list.arabicKey] ?: "").trim(),
+                        (w.data[list.definitionKey] ?: "").trim()
+                    )
+                }
+            }
+
+            when (chosenMode) {
+                LockGameMode.CHOICE, LockGameMode.AUDIO_CHOICE -> {
+                    val useDef = chosenMode == LockGameMode.CHOICE && arabic.isEmpty() && definition.isNotEmpty()
+                    val correct = if (useDef) definition else arabic.ifEmpty { english }
+                    val distractors = allPoolWords
+                        .filter { !it.first.equals(english, ignoreCase = true) }
+                        .map { if (useDef) it.third else it.second }
+                        .filter { it.isNotEmpty() && it != correct }
+                        .distinct()
+                        .shuffled()
+                        .take(3)
+                    val options = (distractors + correct).distinct().shuffled()
+
+                    _uiState.value = LockScreenGameState(
+                        isLoading = false,
+                        hasWord = true,
+                        mode = chosenMode,
+                        listName = chosenList.name,
+                        englishWord = english,
+                        arabicMeaning = arabic,
+                        definition = definition,
+                        options = options,
+                        correctOption = correct,
+                        coins = currencyManager.getCoins()
+                    )
+
+                    if (chosenMode == LockGameMode.AUDIO_CHOICE || pronounceOnStart) {
+                        speak(english)
+                    }
+                }
+
+                LockGameMode.SPELLING, LockGameMode.DEFINITION -> {
+                    val letters = cleanSpellingTarget.toList().map { it.toString() }.toMutableList()
+                    if (chosenMode == LockGameMode.DEFINITION) {
+                        val extraCount = when (selectedDifficulty) {
+                            "BEGINNER" -> 1
+                            "INTERMEDIATE" -> 3
+                            "ADVANCED" -> 5
+                            else -> 2
+                        }
+                        val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                        repeat(extraCount) {
+                            letters.add(alphabet.random().toString())
+                        }
+                    }
+                    val shuffled = letters.shuffled().mapIndexed { i, ch -> LetterInfo(ch, i) }
+
+                    _uiState.value = LockScreenGameState(
+                        isLoading = false,
+                        hasWord = true,
+                        mode = chosenMode,
+                        listName = chosenList.name,
+                        englishWord = cleanSpellingTarget,
+                        arabicMeaning = arabic,
+                        definition = definition,
+                        wordLength = cleanSpellingTarget.length,
+                        userAnswer = List(cleanSpellingTarget.length) { "" },
+                        shuffledLetters = shuffled,
+                        coins = currencyManager.getCoins()
+                    )
+
+                    if (chosenMode == LockGameMode.SPELLING || pronounceOnStart) {
+                        speak(english)
+                    }
+                }
+            }
+        }
+    }
+
+    fun speakCurrentWord() {
+        val word = _uiState.value.englishWord
+        if (word.isNotEmpty()) {
+            speak(word)
+        }
+    }
+
+    private fun speak(word: String) {
+        if (isTtsReady) {
+            try {
+                tts?.speak(word, TextToSpeech.QUEUE_FLUSH, null, null)
+            } catch (_: Exception) {}
+        } else {
+            pendingAutoSpeakWord = word
+        }
+    }
+
+    fun onOptionSelected(option: String, onAutoClose: () -> Unit) {
+        val state = _uiState.value
+        if (state.isAnswered) return
+
+        val correct = option == state.correctOption
+        if (correct) {
+            handleCorrectAnswer(state.listName, state.englishWord, onAutoClose)
+            _uiState.update {
+                it.copy(
+                    selectedOption = option,
+                    isAnswered = true,
+                    isCorrect = true,
+                    coinsEarned = 5,
+                    coins = currencyManager.getCoins(),
+                    feedbackMessage = "أحسنت! +5 عملات"
+                )
+            }
+        } else {
+            soundManager.playWrong()
+            _uiState.update {
+                it.copy(
+                    selectedOption = option,
+                    isAnswered = true,
+                    isCorrect = false,
+                    feedbackMessage = "الإجابة الصحيحة: ${state.correctOption}"
+                )
+            }
+        }
+    }
+
+    fun onLetterClick(letterInfo: LetterInfo, onAutoClose: () -> Unit) {
+        val state = _uiState.value
+        if (letterInfo.isUsed || state.isAnswered) return
+
+        val emptyIndex = state.userAnswer.indexOfFirst { it.isEmpty() }
+        if (emptyIndex == -1) return
+
+        val newAnswer = state.userAnswer.toMutableList()
+        newAnswer[emptyIndex] = letterInfo.char
+
+        val newShuffled = state.shuffledLetters.map {
+            if (it.id == letterInfo.id) it.copy(isUsed = true) else it
+        }
+
+        _uiState.update { it.copy(userAnswer = newAnswer, shuffledLetters = newShuffled, feedbackMessage = null) }
+
+        if (newAnswer.none { it.isEmpty() }) {
+            checkSpellingAnswer(newAnswer, onAutoClose)
+        }
+    }
+
+    fun onAnswerLetterClick(index: Int) {
+        val state = _uiState.value
+        if (state.isAnswered || index !in state.userAnswer.indices || index in state.revealedIndices) return
+
+        val charToRemove = state.userAnswer[index]
+        if (charToRemove.isEmpty()) return
+
+        val newAnswer = state.userAnswer.toMutableList()
+        newAnswer[index] = ""
+
+        var restored = false
+        val newShuffled = state.shuffledLetters.map {
+            if (!restored && it.char == charToRemove && it.isUsed) {
+                restored = true
+                it.copy(isUsed = false)
+            } else it
+        }
+
+        _uiState.update { it.copy(userAnswer = newAnswer, shuffledLetters = newShuffled, feedbackMessage = null) }
+    }
+
+    fun resetWordInput() {
+        val state = _uiState.value
+        if (state.isAnswered) return
+        state.userAnswer.forEachIndexed { idx, ch ->
+            if (ch.isNotEmpty() && idx !in state.revealedIndices) {
+                onAnswerLetterClick(idx)
+            }
+        }
+    }
+
+    fun useHint(onAutoClose: () -> Unit) {
+        val state = _uiState.value
+        if (state.isAnswered) return
+        if (state.coins < 5) {
+            _uiState.update { it.copy(feedbackMessage = "لا توجد عملات كافية (5 عملات)") }
+            return
+        }
+
+        val correct = state.englishWord
+        val unrevealed = (0 until correct.length).filter { index ->
+            index !in state.revealedIndices &&
+                (state.userAnswer.getOrNull(index).isNullOrEmpty() || state.userAnswer[index] != correct[index].toString())
+        }
+        if (unrevealed.isEmpty()) return
+
+        val indexToReveal = unrevealed.random()
+        val charToReveal = correct[indexToReveal].toString()
+
+        val newAnswer = state.userAnswer.toMutableList()
+        val oldChar = newAnswer[indexToReveal]
+        var newShuffled = state.shuffledLetters
+
+        if (oldChar.isNotEmpty()) {
+            var foundBack = false
+            newShuffled = newShuffled.map {
+                if (!foundBack && it.char == oldChar && it.isUsed) {
+                    foundBack = true
+                    it.copy(isUsed = false)
+                } else it
+            }
+        }
+
+        var foundTake = false
+        newShuffled = newShuffled.map {
+            if (!foundTake && it.char == charToReveal && !it.isUsed) {
+                foundTake = true
+                it.copy(isUsed = true)
+            } else it
+        }
+
+        newAnswer[indexToReveal] = charToReveal
+        if (currencyManager.spendCoins(5)) {
+            soundManager.playCoinReward()
+        }
+
+        _uiState.update {
+            it.copy(
+                userAnswer = newAnswer,
+                revealedIndices = it.revealedIndices + indexToReveal,
+                shuffledLetters = newShuffled,
+                coins = currencyManager.getCoins(),
+                feedbackMessage = null
+            )
+        }
+
+        if (newAnswer.none { it.isEmpty() }) {
+            checkSpellingAnswer(newAnswer, onAutoClose)
+        }
+    }
+
+    private fun checkSpellingAnswer(answerList: List<String>, onAutoClose: () -> Unit) {
+        val state = _uiState.value
+        val typed = answerList.joinToString("")
+        if (typed == state.englishWord) {
+            handleCorrectAnswer(state.listName, state.englishWord, onAutoClose)
+            _uiState.update {
+                it.copy(
+                    isAnswered = true,
+                    isCorrect = true,
+                    coinsEarned = 5,
+                    coins = currencyManager.getCoins(),
+                    feedbackMessage = "أحسنت! +5 عملات"
+                )
+            }
+        } else {
+            soundManager.playWrong()
+            _uiState.update {
+                it.copy(
+                    isCorrect = false,
+                    feedbackMessage = "حاول مرة أخرى!"
+                )
+            }
+        }
+    }
+
+    private fun handleCorrectAnswer(listName: String, word: String, onAutoClose: () -> Unit) {
+        soundManager.playCorrect()
+        currencyManager.addCoins(5)
+        soundManager.playCoinReward()
+        updateListLastAccess(context, listName)
+        StreakManager.recordLearningActivity(context)
+        if (pronounceOnCorrect && word.isNotEmpty()) {
+            speak(word)
+        }
+
+        autoCloseJob?.cancel()
+        autoCloseJob = viewModelScope.launch {
+            delay(1800)
+            onAutoClose()
+        }
+    }
+
+    fun cancelAutoClose() {
+        autoCloseJob?.cancel()
+    }
+
+    override fun onCleared() {
+        autoCloseJob?.cancel()
+        tts?.stop()
+        tts?.shutdown()
+        soundManager.release()
+        super.onCleared()
+    }
+}
+
+@Composable
+fun LockScreenGameRoot(
+    reloadTrigger: Int,
+    onClose: () -> Unit,
+    viewModel: LockScreenGameViewModel = viewModel()
+) {
+    val uiState by viewModel.uiState.collectAsState()
+
+    LaunchedEffect(reloadTrigger) {
+        if (reloadTrigger > 0) {
+            viewModel.loadRandomWordGame()
+        }
+    }
+
+    LockScreenGameContent(
+        uiState = uiState,
+        onClose = onClose,
+        onNextRandomWord = {
+            viewModel.cancelAutoClose()
+            viewModel.loadRandomWordGame()
+        },
+        onPlaySound = { viewModel.speakCurrentWord() },
+        onOptionSelected = { option -> viewModel.onOptionSelected(option, onClose) },
+        onLetterClick = { letter -> viewModel.onLetterClick(letter, onClose) },
+        onAnswerLetterClick = { idx -> viewModel.onAnswerLetterClick(idx) },
+        onUseHint = { viewModel.useHint(onClose) },
+        onResetWord = { viewModel.resetWordInput() }
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun LockScreenGameContent(
+    uiState: LockScreenGameState,
+    onClose: () -> Unit,
+    onNextRandomWord: () -> Unit,
+    onPlaySound: () -> Unit,
+    onOptionSelected: (String) -> Unit,
+    onLetterClick: (LetterInfo) -> Unit,
+    onAnswerLetterClick: (Int) -> Unit,
+    onUseHint: () -> Unit,
+    onResetWord: () -> Unit
+) {
+    val isDark = isSystemInDarkTheme()
+    val primary = MaterialTheme.colorScheme.primary
+    val bgBrush = Brush.verticalGradient(
+        colors = if (isDark) {
+            listOf(Color(0xFF0D0F14), Color(0xFF171C28), Color(0xFF0D0F14))
+        } else {
+            listOf(primary.copy(alpha = 0.14f), MaterialTheme.colorScheme.background, MaterialTheme.colorScheme.background)
+        }
+    )
+
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(bgBrush)
+                .systemBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 16.dp)
+        ) {
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                // Top Header
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        onClick = onClose,
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)),
+                        modifier = Modifier.size(42.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "إغلاق",
+                                tint = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = primary.copy(alpha = 0.12f)
+                    ) {
+                        Text(
+                            text = "شاشة القفل • ${uiState.mode.arabicTitle}",
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                color = primary,
+                                fontWeight = FontWeight.Bold
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    CoinsBox(coins = uiState.coins.toString())
+                }
+
+                Spacer(modifier = Modifier.height(16.dp))
+
+                if (uiState.isLoading) {
+                    Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(color = primary)
+                    }
+                } else if (!uiState.hasWord) {
+                    Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                text = "لا توجد كلمات متاحة حالياً",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Button(onClick = onClose, shape = RoundedCornerShape(14.dp)) {
+                                Text("إغلاق")
+                            }
+                        }
+                    }
+                } else {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .verticalScroll(rememberScrollState()),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        if (uiState.listName.isNotEmpty()) {
+                            Text(
+                                text = "من قائمة: ${uiState.listName}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                        }
+
+                        // Question Card
+                        ElevatedCard(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(28.dp),
+                            colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            elevation = CardDefaults.elevatedCardElevation(defaultElevation = 4.dp)
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(24.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                when (uiState.mode) {
+                                    LockGameMode.CHOICE -> {
+                                        Text(
+                                            text = "اختر المعنى الصحيح لهذه الكلمة",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Spacer(modifier = Modifier.height(18.dp))
+                                        Text(
+                                            text = uiState.englishWord,
+                                            style = MaterialTheme.typography.displaySmall.copy(
+                                                fontWeight = FontWeight.Black,
+                                                color = primary
+                                            ),
+                                            textAlign = TextAlign.Center
+                                        )
+                                        Spacer(modifier = Modifier.height(18.dp))
+                                        SoundMiniButton(onClick = onPlaySound)
+                                    }
+
+                                    LockGameMode.AUDIO_CHOICE -> {
+                                        Text(
+                                            text = "استمع للكلمة واختر معناها",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Spacer(modifier = Modifier.height(24.dp))
+                                        SpellingBigSoundButton(onClick = onPlaySound)
+                                        Spacer(modifier = Modifier.height(12.dp))
+                                        if (uiState.isAnswered) {
+                                            Text(
+                                                text = uiState.englishWord,
+                                                style = MaterialTheme.typography.titleLarge.copy(
+                                                    fontWeight = FontWeight.ExtraBold,
+                                                    color = primary
+                                                )
+                                            )
+                                        }
+                                    }
+
+                                    LockGameMode.DEFINITION -> {
+                                        Text(
+                                            text = "خمّن الكلمة من التعريف",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Spacer(modifier = Modifier.height(14.dp))
+                                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                            Text(
+                                                text = uiState.definition,
+                                                style = MaterialTheme.typography.bodyLarge.copy(
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = MaterialTheme.colorScheme.onSurface,
+                                                    lineHeight = 24.sp
+                                                ),
+                                                textAlign = TextAlign.Center
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.height(18.dp))
+                                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                            LockScreenWordSlots(
+                                                wordLength = uiState.wordLength,
+                                                userAnswer = uiState.userAnswer,
+                                                revealedIndices = uiState.revealedIndices,
+                                                onSlotClick = onAnswerLetterClick
+                                            )
+                                        }
+                                    }
+
+                                    LockGameMode.SPELLING -> {
+                                        Text(
+                                            text = "استمع للكلمة واكتب حروفها",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Spacer(modifier = Modifier.height(18.dp))
+                                        SpellingBigSoundButton(onClick = onPlaySound)
+                                        Spacer(modifier = Modifier.height(18.dp))
+                                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                            LockScreenWordSlots(
+                                                wordLength = uiState.wordLength,
+                                                userAnswer = uiState.userAnswer,
+                                                revealedIndices = uiState.revealedIndices,
+                                                onSlotClick = onAnswerLetterClick
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(18.dp))
+
+                        // Interaction Area
+                        when (uiState.mode) {
+                            LockGameMode.CHOICE, LockGameMode.AUDIO_CHOICE -> {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    uiState.options.forEachIndexed { index, option ->
+                                        val letter = ('A' + index).toString()
+                                        NewOptionButton(
+                                            letter = letter,
+                                            text = option,
+                                            isSelected = uiState.selectedOption == option,
+                                            isCorrect = uiState.correctOption == option,
+                                            showResult = uiState.isAnswered,
+                                            onClick = { onOptionSelected(option) }
+                                        )
+                                    }
+                                }
+                            }
+
+                            LockGameMode.DEFINITION, LockGameMode.SPELLING -> {
+                                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                    FlowRow(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.Center,
+                                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                                        maxItemsInEachRow = 6
+                                    ) {
+                                        uiState.shuffledLetters.forEach { letterInfo ->
+                                            val used = letterInfo.isUsed
+                                            Surface(
+                                                modifier = Modifier
+                                                    .padding(4.dp)
+                                                    .size(48.dp)
+                                                    .clickable(enabled = !used && !uiState.isAnswered) {
+                                                        onLetterClick(letterInfo)
+                                                    },
+                                                shape = RoundedCornerShape(12.dp),
+                                                color = if (used) MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
+                                                else MaterialTheme.colorScheme.surface,
+                                                shadowElevation = if (used) 0.dp else 2.dp,
+                                                border = BorderStroke(
+                                                    1.dp,
+                                                    MaterialTheme.colorScheme.outline.copy(alpha = if (used) 0.05f else 0.18f)
+                                                )
+                                            ) {
+                                                Box(contentAlignment = Alignment.Center) {
+                                                    Text(
+                                                        text = letterInfo.char,
+                                                        style = MaterialTheme.typography.titleMedium.copy(
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = if (used) MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3f)
+                                                            else primary
+                                                        )
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if (!uiState.isAnswered) {
+                                    Spacer(modifier = Modifier.height(14.dp))
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        BottomActionButtonSmall(
+                                            text = "إعادة",
+                                            icon = { RestartIconSmall(color = primary) },
+                                            onClick = onResetWord,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        BottomActionButtonSmall(
+                                            text = "تلميح (5)",
+                                            icon = { HintIconSmall(color = primary) },
+                                            onClick = onUseHint,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(14.dp))
+
+                        AnimatedVisibility(
+                            visible = uiState.feedbackMessage != null,
+                            enter = fadeIn(),
+                            exit = fadeOut()
+                        ) {
+                            val isWin = uiState.isCorrect == true
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = if (isWin) Color(0xFF4CAF50).copy(alpha = 0.15f) else Color(0xFFF44336).copy(alpha = 0.15f),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (isWin) Color(0xFF4CAF50) else Color(0xFFF44336)
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = uiState.feedbackMessage.orEmpty(),
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                                    color = if (isWin) Color(0xFF2E7D32) else Color(0xFFC62828),
+                                    fontWeight = FontWeight.Bold,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    // Bottom Controls
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onClose,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(50.dp),
+                            shape = RoundedCornerShape(16.dp)
+                        ) {
+                            Text("تخطي وإغلاق", fontWeight = FontWeight.Bold)
+                        }
+
+                        Button(
+                            onClick = onNextRandomWord,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(50.dp),
+                            shape = RoundedCornerShape(16.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = primary)
+                        ) {
+                            Text("كلمة أخرى", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SoundMiniButton(onClick: () -> Unit) {
+    Surface(
+        onClick = onClick,
+        shape = CircleShape,
+        color = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.size(56.dp),
+        shadowElevation = 4.dp
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                painter = painterResource(id = R.drawable.ic_speaker),
+                contentDescription = "نطق الكلمة",
+                tint = MaterialTheme.colorScheme.onPrimary,
+                modifier = Modifier.size(26.dp)
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun LockScreenWordSlots(
+    wordLength: Int,
+    userAnswer: List<String>,
+    revealedIndices: Set<Int>,
+    onSlotClick: (Int) -> Unit
+) {
+    val slotSize = when {
+        wordLength <= 6 -> 46.dp
+        wordLength <= 10 -> 38.dp
+        else -> 32.dp
+    }
+    FlowRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.Center,
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        repeat(wordLength) { index ->
+            val ch = userAnswer.getOrNull(index) ?: ""
+            Box(
+                modifier = Modifier
+                    .padding(2.dp)
+                    .size(slotSize)
+                    .clip(RoundedCornerShape(10.dp))
+                    .border(
+                        width = 1.5.dp,
+                        color = if (index in revealedIndices) BrandYellow else MaterialTheme.colorScheme.primary,
+                        shape = RoundedCornerShape(10.dp)
+                    )
+                    .background(MaterialTheme.colorScheme.surface)
+                    .clickable { onSlotClick(index) },
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = ch,
+                    style = MaterialTheme.typography.titleMedium.copy(
+                        fontWeight = FontWeight.Bold,
+                        color = if (index in revealedIndices) BrandYellow else MaterialTheme.colorScheme.primary
+                    )
+                )
+            }
+        }
+    }
+}

@@ -1,0 +1,34 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+
+    <!-- Headband -->
+    <path
+        android:pathData="M4,12c0,-4.4 3.6,-8 8,-8s8,3.6 8,8"
+        android:strokeColor="#8B5CF6"
+        android:strokeWidth="2.5"
+        android:strokeLineCap="round"/>
+
+    <!-- Left Cup -->
+    <path
+        android:fillColor="#8B5CF6"
+        android:pathData="M2,11h4c0.6,0 1,0.4 1,1v7c0,0.6 -0.4,1 -1,1h-4c-0.6,0 -1,-0.4 -1,-1v-7c0,-0.6 0.4,-1 1,-1z"/>
+
+    <!-- Right Cup -->
+    <path
+        android:fillColor="#8B5CF6"
+        android:pathData="M17,11h4c0.6,0 1,0.4 1,1v7c0,0.6 -0.4,1 -1,1h-4c-0.6,0 -1,-0.4 -1,-1v-7c0,-0.6 0.4,-1 1,-1z"/>
+
+    <!-- Inner Cup Detail -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillAlpha="0.2"
+        android:pathData="M3,13h2v4h-2zM19,13h2v4h-2z"/>
+
+    <!-- Decorative Star in center to match edu theme -->
+    <path
+        android:fillColor="#EC4899"
+        android:pathData="M12,7l0.6,1.4l1.4,0.6l-1.4,0.6l-0.6,1.4l-0.6,-1.4l-1.4,-0.6l1.4,-0.6z"/>
+</vector>
