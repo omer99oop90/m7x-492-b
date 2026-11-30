@@ -13,8 +13,12 @@ android {
         applicationId = "com.example.gameformywords"
         minSdk = 24
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = providers.gradleProperty("versionCode").orNull?.toIntOrNull()
+            ?: providers.environmentVariable("GITHUB_RUN_NUMBER").orNull?.toIntOrNull()?.plus(1)
+            ?: 1
+        versionName = providers.gradleProperty("versionName").orNull
+            ?: providers.environmentVariable("GITHUB_RUN_NUMBER").orNull?.let { "1.0.$it" }
+            ?: "1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
