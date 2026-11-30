@@ -10,7 +10,7 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.example.gameformywords"
+        applicationId = "com.gameformywords.app"
         minSdk = 24
         targetSdk = 35
         versionCode = providers.gradleProperty("versionCode").orNull?.toIntOrNull()
