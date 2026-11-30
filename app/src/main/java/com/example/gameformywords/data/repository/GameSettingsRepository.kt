@@ -143,7 +143,7 @@ class GameSettingsRepository(private val context: Context) {
     }
 
     val lockScreenPreferencesFlow: Flow<LockScreenGamePreferences> = context.dataStore.data.map { preferences ->
-        val defaultTypes = setOf("choice", "audio_choice", "spelling", "definition")
+        val defaultTypes = setOf("choice", "audio_choice", "spelling", "definition", "word_search", "matching")
         val storedTypes = preferences[PreferencesKeys.LOCK_SCREEN_GAME_TYPES]
         LockScreenGamePreferences(
             enabled = preferences[PreferencesKeys.LOCK_SCREEN_GAME_ENABLED] ?: false,

@@ -1521,7 +1521,9 @@ fun LockScreenGameSettingsContent(
                     "choice" to "اختر المعنى",
                     "audio_choice" to "استمع واختر",
                     "definition" to "تخمين من التعريف",
-                    "spelling" to "اسمع واكتب"
+                    "spelling" to "اسمع واكتب",
+                    "word_search" to "البحث عن الكلمات",
+                    "matching" to "مطابقة الكلمة"
                 )
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),

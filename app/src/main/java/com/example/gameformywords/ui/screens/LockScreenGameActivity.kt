@@ -117,7 +117,9 @@ enum class LockGameMode(val id: String, val arabicTitle: String) {
     CHOICE("choice", "اختر المعنى الصحيح"),
     AUDIO_CHOICE("audio_choice", "استمع واختر المعنى"),
     DEFINITION("definition", "تخمين الكلمة"),
-    SPELLING("spelling", "اسمع واكتب")
+    SPELLING("spelling", "اسمع واكتب"),
+    WORD_SEARCH("word_search", "البحث عن الكلمات"),
+    MATCHING("matching", "مطابقة الكلمة مع المعنى")
 }
 
 data class LockScreenGameState(
@@ -137,6 +139,18 @@ data class LockScreenGameState(
     val userAnswer: List<String> = emptyList(),
     val shuffledLetters: List<LetterInfo> = emptyList(),
     val revealedIndices: Set<Int> = emptySet(),
+    // Word Search
+    val wordSearchGridSize: Int = 0,
+    val wordSearchGrid: List<List<Char>> = emptyList(),
+    val wordSearchTargetCells: Set<Pair<Int, Int>> = emptySet(),
+    val wordSearchSelectedCells: List<Pair<Int, Int>> = emptyList(),
+    // Matching
+    val matchingLeftWords: List<Pair<String, String>> = emptyList(),
+    val matchingRightMeanings: List<Pair<String, String>> = emptyList(),
+    val matchingSelectedLeft: String? = null,
+    val matchingSelectedRight: String? = null,
+    val matchingMatchedIds: Set<String> = emptySet(),
+    val matchingWrongPair: Pair<String, String>? = null,
     // Status
     val isAnswered: Boolean = false,
     val isCorrect: Boolean? = null,
@@ -211,6 +225,20 @@ class LockScreenGameViewModel(application: Application) : AndroidViewModel(appli
 
             val cleanSpellingTarget = english.uppercase().filter { it.isLetter() }
 
+            val allPoolWords = candidateLists.flatMap { list ->
+                list.words.map { w ->
+                    Triple(
+                        (w.data[list.englishKey] ?: "").trim(),
+                        (w.data[list.arabicKey] ?: "").trim(),
+                        (w.data[list.definitionKey] ?: "").trim()
+                    )
+                }
+            }
+
+            val distinctMatchingPairs = allPoolWords
+                .filter { it.first.isNotEmpty() && it.second.isNotEmpty() }
+                .distinctBy { it.first.lowercase() }
+
             val validModes = buildList {
                 if (english.isNotEmpty() && (arabic.isNotEmpty() || definition.isNotEmpty())) {
                     add(LockGameMode.CHOICE)
@@ -224,20 +252,16 @@ class LockScreenGameViewModel(application: Application) : AndroidViewModel(appli
                         add(LockGameMode.DEFINITION)
                     }
                 }
+                if (cleanSpellingTarget.length in 2..9) {
+                    add(LockGameMode.WORD_SEARCH)
+                }
+                if (distinctMatchingPairs.size >= 2) {
+                    add(LockGameMode.MATCHING)
+                }
             }
 
             val filteredModes = validModes.filter { it.id in lockPrefs.allowedGameTypes }
             val chosenMode = (filteredModes.ifEmpty { validModes }).randomOrNull() ?: LockGameMode.CHOICE
-
-            val allPoolWords = candidateLists.flatMap { list ->
-                list.words.map { w ->
-                    Triple(
-                        (w.data[list.englishKey] ?: "").trim(),
-                        (w.data[list.arabicKey] ?: "").trim(),
-                        (w.data[list.definitionKey] ?: "").trim()
-                    )
-                }
-            }
 
             when (chosenMode) {
                 LockGameMode.CHOICE, LockGameMode.AUDIO_CHOICE -> {
@@ -304,6 +328,200 @@ class LockScreenGameViewModel(application: Application) : AndroidViewModel(appli
                         speak(english)
                     }
                 }
+
+                LockGameMode.WORD_SEARCH -> {
+                    val gridSize = maxOf(6, minOf(9, cleanSpellingTarget.length + 1))
+                    val (grid, targetCells) = generateWordSearchGrid(cleanSpellingTarget, gridSize)
+                    _uiState.value = LockScreenGameState(
+                        isLoading = false,
+                        hasWord = true,
+                        mode = LockGameMode.WORD_SEARCH,
+                        listName = chosenList.name,
+                        englishWord = cleanSpellingTarget,
+                        arabicMeaning = arabic,
+                        definition = definition,
+                        wordLength = cleanSpellingTarget.length,
+                        wordSearchGridSize = gridSize,
+                        wordSearchGrid = grid,
+                        wordSearchTargetCells = targetCells,
+                        coins = currencyManager.getCoins()
+                    )
+                    if (pronounceOnStart) {
+                        speak(english)
+                    }
+                }
+
+                LockGameMode.MATCHING -> {
+                    val selectedPairs = distinctMatchingPairs.shuffled().take(4)
+                    val leftList = selectedPairs.map { it.first to it.first }.shuffled()
+                    val rightList = selectedPairs.map { it.first to it.second }.shuffled()
+                    _uiState.value = LockScreenGameState(
+                        isLoading = false,
+                        hasWord = true,
+                        mode = LockGameMode.MATCHING,
+                        listName = chosenList.name,
+                        englishWord = selectedPairs.firstOrNull()?.first.orEmpty(),
+                        matchingLeftWords = leftList,
+                        matchingRightMeanings = rightList,
+                        coins = currencyManager.getCoins()
+                    )
+                }
+            }
+        }
+    }
+
+    private fun generateWordSearchGrid(target: String, size: Int): Pair<List<List<Char>>, Set<Pair<Int, Int>>> {
+        val grid = Array(size) { CharArray(size) { ' ' } }
+        val directions = listOf(0 to 1, 1 to 0, 1 to 1, 1 to -1)
+        val candidates = mutableListOf<List<Pair<Int, Int>>>()
+
+        for ((dr, dc) in directions) {
+            for (r in 0 until size) {
+                for (c in 0 until size) {
+                    val endR = r + dr * (target.length - 1)
+                    val endC = c + dc * (target.length - 1)
+                    if (endR in 0 until size && endC in 0 until size) {
+                        candidates.add((0 until target.length).map { i -> (r + dr * i) to (c + dc * i) })
+                    }
+                }
+            }
+        }
+
+        val chosenPath = candidates.randomOrNull()
+            ?: (0 until minOf(size, target.length)).map { i -> 0 to i }
+
+        chosenPath.forEachIndexed { idx, (r, c) ->
+            if (idx < target.length) {
+                grid[r][c] = target[idx]
+            }
+        }
+
+        val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        for (r in 0 until size) {
+            for (c in 0 until size) {
+                if (grid[r][c] == ' ') {
+                    grid[r][c] = alphabet.random()
+                }
+            }
+        }
+
+        return grid.map { it.toList() } to chosenPath.toSet()
+    }
+
+    fun onWordSearchCellClick(row: Int, col: Int, onAutoClose: () -> Unit) {
+        val state = _uiState.value
+        if (state.isAnswered) return
+        val cell = row to col
+        val current = state.wordSearchSelectedCells.toMutableList()
+        if (cell in current) {
+            current.remove(cell)
+            _uiState.update { it.copy(wordSearchSelectedCells = current, feedbackMessage = null) }
+            return
+        }
+
+        current.add(cell)
+        val formed = current.joinToString("") { (r, c) -> state.wordSearchGrid[r][c].toString() }
+
+        if (current.toSet() == state.wordSearchTargetCells || formed == state.englishWord) {
+            handleCorrectAnswer(state.listName, state.englishWord, onAutoClose)
+            _uiState.update {
+                it.copy(
+                    wordSearchSelectedCells = current,
+                    isAnswered = true,
+                    isCorrect = true,
+                    coinsEarned = 5,
+                    coins = currencyManager.getCoins(),
+                    feedbackMessage = "أحسنت! +5 عملات"
+                )
+            }
+        } else if (current.size >= state.englishWord.length) {
+            soundManager.playWrong()
+            _uiState.update {
+                it.copy(
+                    wordSearchSelectedCells = emptyList(),
+                    feedbackMessage = "ليست الكلمة المطلوبة، حاول مجدداً"
+                )
+            }
+        } else {
+            _uiState.update { it.copy(wordSearchSelectedCells = current, feedbackMessage = null) }
+        }
+    }
+
+    fun resetWordSearchSelection() {
+        val state = _uiState.value
+        if (state.isAnswered) return
+        _uiState.update { it.copy(wordSearchSelectedCells = emptyList(), feedbackMessage = null) }
+    }
+
+    fun onMatchingLeftClick(id: String, onAutoClose: () -> Unit) {
+        val state = _uiState.value
+        if (state.isAnswered || id in state.matchingMatchedIds) return
+        val nextLeft = if (state.matchingSelectedLeft == id) null else id
+        val right = state.matchingSelectedRight
+        if (nextLeft != null && right != null) {
+            evaluateMatchingPair(nextLeft, right, onAutoClose)
+        } else {
+            _uiState.update {
+                it.copy(matchingSelectedLeft = nextLeft, matchingWrongPair = null, feedbackMessage = null)
+            }
+        }
+    }
+
+    fun onMatchingRightClick(id: String, onAutoClose: () -> Unit) {
+        val state = _uiState.value
+        if (state.isAnswered || id in state.matchingMatchedIds) return
+        val nextRight = if (state.matchingSelectedRight == id) null else id
+        val left = state.matchingSelectedLeft
+        if (left != null && nextRight != null) {
+            evaluateMatchingPair(left, nextRight, onAutoClose)
+        } else {
+            _uiState.update {
+                it.copy(matchingSelectedRight = nextRight, matchingWrongPair = null, feedbackMessage = null)
+            }
+        }
+    }
+
+    private fun evaluateMatchingPair(leftId: String, rightId: String, onAutoClose: () -> Unit) {
+        val state = _uiState.value
+        if (leftId == rightId) {
+            val newMatched = state.matchingMatchedIds + leftId
+            speak(leftId)
+            if (newMatched.size == state.matchingLeftWords.size) {
+                handleCorrectAnswer(state.listName, leftId, onAutoClose)
+                _uiState.update {
+                    it.copy(
+                        matchingMatchedIds = newMatched,
+                        matchingSelectedLeft = null,
+                        matchingSelectedRight = null,
+                        matchingWrongPair = null,
+                        isAnswered = true,
+                        isCorrect = true,
+                        coinsEarned = 5,
+                        coins = currencyManager.getCoins(),
+                        feedbackMessage = "أحسنت! +5 عملات"
+                    )
+                }
+            } else {
+                soundManager.playCorrect()
+                _uiState.update {
+                    it.copy(
+                        matchingMatchedIds = newMatched,
+                        matchingSelectedLeft = null,
+                        matchingSelectedRight = null,
+                        matchingWrongPair = null,
+                        feedbackMessage = null
+                    )
+                }
+            }
+        } else {
+            soundManager.playWrong()
+            _uiState.update {
+                it.copy(
+                    matchingSelectedLeft = null,
+                    matchingSelectedRight = null,
+                    matchingWrongPair = leftId to rightId,
+                    feedbackMessage = "غير متطابق، حاول مجدداً"
+                )
             }
         }
     }
@@ -550,7 +768,11 @@ fun LockScreenGameRoot(
         onLetterClick = { letter -> viewModel.onLetterClick(letter, onClose) },
         onAnswerLetterClick = { idx -> viewModel.onAnswerLetterClick(idx) },
         onUseHint = { viewModel.useHint(onClose) },
-        onResetWord = { viewModel.resetWordInput() }
+        onResetWord = { viewModel.resetWordInput() },
+        onWordSearchCellClick = { r, c -> viewModel.onWordSearchCellClick(r, c, onClose) },
+        onResetWordSearch = { viewModel.resetWordSearchSelection() },
+        onMatchingLeftClick = { id -> viewModel.onMatchingLeftClick(id, onClose) },
+        onMatchingRightClick = { id -> viewModel.onMatchingRightClick(id, onClose) }
     )
 }
 
@@ -566,7 +788,11 @@ fun LockScreenGameContent(
     onLetterClick: (LetterInfo) -> Unit,
     onAnswerLetterClick: (Int) -> Unit,
     onUseHint: () -> Unit,
-    onResetWord: () -> Unit
+    onResetWord: () -> Unit,
+    onWordSearchCellClick: (Int, Int) -> Unit,
+    onResetWordSearch: () -> Unit,
+    onMatchingLeftClick: (String) -> Unit,
+    onMatchingRightClick: (String) -> Unit
 ) {
     val primary = MaterialTheme.colorScheme.primary
     val bgBrush = Brush.verticalGradient(
@@ -773,6 +999,50 @@ fun LockScreenGameContent(
                                             )
                                         }
                                     }
+
+                                    LockGameMode.WORD_SEARCH -> {
+                                        Text(
+                                            text = "ابحث عن حروف الكلمة داخل الشبكة",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Spacer(modifier = Modifier.height(10.dp))
+                                        if (uiState.arabicMeaning.isNotEmpty()) {
+                                            Text(
+                                                text = uiState.arabicMeaning,
+                                                style = MaterialTheme.typography.headlineSmall.copy(
+                                                    fontWeight = FontWeight.Black,
+                                                    color = primary
+                                                ),
+                                                textAlign = TextAlign.Center
+                                            )
+                                            Spacer(modifier = Modifier.height(6.dp))
+                                        }
+                                        Text(
+                                            text = "${uiState.wordLength} حروف",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+
+                                    LockGameMode.MATCHING -> {
+                                        Text(
+                                            text = "طابق كل كلمة إنجليزية بمعناها العربي",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Spacer(modifier = Modifier.height(8.dp))
+                                        Text(
+                                            text = "${uiState.matchingMatchedIds.size} / ${uiState.matchingLeftWords.size}",
+                                            style = MaterialTheme.typography.titleMedium.copy(
+                                                fontWeight = FontWeight.ExtraBold,
+                                                color = primary
+                                            )
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -859,6 +1129,176 @@ fun LockScreenGameContent(
                                             onClick = onUseHint,
                                             modifier = Modifier.weight(1f)
                                         )
+                                    }
+                                }
+                            }
+
+                            LockGameMode.WORD_SEARCH -> {
+                                val cellSize = when {
+                                    uiState.wordSearchGridSize <= 6 -> 44.dp
+                                    uiState.wordSearchGridSize == 7 -> 38.dp
+                                    uiState.wordSearchGridSize == 8 -> 34.dp
+                                    else -> 30.dp
+                                }
+                                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        uiState.wordSearchGrid.forEachIndexed { r, rowChars ->
+                                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                rowChars.forEachIndexed { c, ch ->
+                                                    val pos = r to c
+                                                    val isSelected = pos in uiState.wordSearchSelectedCells
+                                                    val isSolvedTarget = uiState.isAnswered && pos in uiState.wordSearchTargetCells
+                                                    Surface(
+                                                        modifier = Modifier
+                                                            .size(cellSize)
+                                                            .clickable(enabled = !uiState.isAnswered) {
+                                                                onWordSearchCellClick(r, c)
+                                                            },
+                                                        shape = RoundedCornerShape(8.dp),
+                                                        color = when {
+                                                            isSolvedTarget -> Color(0xFF4CAF50)
+                                                            isSelected -> primary
+                                                            else -> MaterialTheme.colorScheme.surface
+                                                        },
+                                                        border = BorderStroke(
+                                                            1.dp,
+                                                            if (isSelected || isSolvedTarget) Color.Transparent
+                                                            else MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
+                                                        )
+                                                    ) {
+                                                        Box(contentAlignment = Alignment.Center) {
+                                                            Text(
+                                                                text = ch.toString(),
+                                                                style = MaterialTheme.typography.titleSmall.copy(
+                                                                    fontWeight = FontWeight.Bold,
+                                                                    color = if (isSelected || isSolvedTarget) Color.White
+                                                                    else MaterialTheme.colorScheme.onSurface
+                                                                )
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if (!uiState.isAnswered) {
+                                    Spacer(modifier = Modifier.height(12.dp))
+                                    BottomActionButtonSmall(
+                                        text = "إعادة التحديد",
+                                        icon = { RestartIconSmall(color = primary) },
+                                        onClick = onResetWordSearch,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                            }
+
+                            LockGameMode.MATCHING -> {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    // English column
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        uiState.matchingLeftWords.forEach { (id, label) ->
+                                            val matched = id in uiState.matchingMatchedIds
+                                            val selected = uiState.matchingSelectedLeft == id
+                                            val isWrong = uiState.matchingWrongPair?.first == id
+                                            Surface(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .heightIn(min = 52.dp)
+                                                    .clickable(enabled = !matched && !uiState.isAnswered) {
+                                                        onMatchingLeftClick(id)
+                                                    },
+                                                shape = RoundedCornerShape(14.dp),
+                                                color = when {
+                                                    matched -> Color(0xFF4CAF50).copy(alpha = 0.16f)
+                                                    isWrong -> Color(0xFFF44336).copy(alpha = 0.16f)
+                                                    selected -> primary.copy(alpha = 0.18f)
+                                                    else -> MaterialTheme.colorScheme.surface
+                                                },
+                                                border = BorderStroke(
+                                                    1.5.dp,
+                                                    when {
+                                                        matched -> Color(0xFF4CAF50)
+                                                        isWrong -> Color(0xFFF44336)
+                                                        selected -> primary
+                                                        else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
+                                                    }
+                                                )
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    Text(
+                                                        text = label,
+                                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
+                                                        textAlign = TextAlign.Center,
+                                                        maxLines = 2,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Arabic column
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        uiState.matchingRightMeanings.forEach { (id, label) ->
+                                            val matched = id in uiState.matchingMatchedIds
+                                            val selected = uiState.matchingSelectedRight == id
+                                            val isWrong = uiState.matchingWrongPair?.second == id
+                                            Surface(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .heightIn(min = 52.dp)
+                                                    .clickable(enabled = !matched && !uiState.isAnswered) {
+                                                        onMatchingRightClick(id)
+                                                    },
+                                                shape = RoundedCornerShape(14.dp),
+                                                color = when {
+                                                    matched -> Color(0xFF4CAF50).copy(alpha = 0.16f)
+                                                    isWrong -> Color(0xFFF44336).copy(alpha = 0.16f)
+                                                    selected -> primary.copy(alpha = 0.18f)
+                                                    else -> MaterialTheme.colorScheme.surface
+                                                },
+                                                border = BorderStroke(
+                                                    1.5.dp,
+                                                    when {
+                                                        matched -> Color(0xFF4CAF50)
+                                                        isWrong -> Color(0xFFF44336)
+                                                        selected -> primary
+                                                        else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
+                                                    }
+                                                )
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    Text(
+                                                        text = label,
+                                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
+                                                        textAlign = TextAlign.Center,
+                                                        maxLines = 2,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
