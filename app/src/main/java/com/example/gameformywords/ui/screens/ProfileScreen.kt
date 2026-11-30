@@ -119,6 +119,7 @@ fun ProfileScreenContent(
     onListsClick: () -> Unit,
     onStatsClick: () -> Unit
 ) {
+    val context = LocalContext.current
     var showEditProfile by remember { mutableStateOf(false) }
     var showLearningPreferences by remember { mutableStateOf(false) }
     var showNotificationSettings by remember { mutableStateOf(false) }
