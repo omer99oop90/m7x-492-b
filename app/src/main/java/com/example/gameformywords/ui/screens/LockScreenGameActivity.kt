@@ -16,7 +16,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -31,6 +32,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -49,6 +51,7 @@ import com.example.gameformywords.ui.theme.BrandYellow
 import com.example.gameformywords.ui.theme.GameForMyWordsTheme
 import com.example.gameformywords.ui.utils.CurrencyManager
 import com.example.gameformywords.ui.utils.LevelStorageHelper
+import com.example.gameformywords.ui.utils.LockScreenManager
 import com.example.gameformywords.ui.utils.SoundEffectsManager
 import com.example.gameformywords.ui.utils.StreakManager
 import kotlinx.coroutines.Job
@@ -59,14 +62,18 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.lang.ref.WeakReference
 import java.util.Locale
 
 class LockScreenGameActivity : ComponentActivity() {
 
     private var reloadTrigger by mutableIntStateOf(0)
+    private var isTestLaunch: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        isTestLaunch = intent?.getBooleanExtra(EXTRA_IS_TEST_LAUNCH, false) == true
+        activeInstance = WeakReference(this)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
@@ -94,6 +101,7 @@ class LockScreenGameActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         isVisible = true
+        activeInstance = WeakReference(this)
     }
 
     override fun onStop() {
@@ -104,12 +112,32 @@ class LockScreenGameActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        isTestLaunch = intent.getBooleanExtra(EXTRA_IS_TEST_LAUNCH, false)
         reloadTrigger++
     }
 
+    override fun onDestroy() {
+        if (activeInstance?.get() === this) {
+            activeInstance = null
+        }
+        super.onDestroy()
+    }
+
     companion object {
+        const val EXTRA_IS_TEST_LAUNCH = "extra_is_test_launch"
+
         @Volatile
         var isVisible: Boolean = false
+
+        @Volatile
+        private var activeInstance: WeakReference<LockScreenGameActivity>? = null
+
+        fun dismissIfUnlocked() {
+            val activity = activeInstance?.get() ?: return
+            if (!activity.isTestLaunch && !activity.isFinishing && !activity.isDestroyed) {
+                activity.finish()
+            }
+        }
     }
 }
 
@@ -127,9 +155,14 @@ data class LockScreenGameState(
     val hasWord: Boolean = false,
     val mode: LockGameMode = LockGameMode.CHOICE,
     val listName: String = "",
+    val rawEnglishWord: String = "",
     val englishWord: String = "",
     val arabicMeaning: String = "",
     val definition: String = "",
+    val exampleSentence: String = "",
+    val isHardWord: Boolean = false,
+    val comboCount: Int = 0,
+    val weeklyWordsCount: Int = 0,
     // Choice / AudioChoice
     val options: List<String> = emptyList(),
     val correctOption: String = "",
@@ -177,6 +210,8 @@ class LockScreenGameViewModel(application: Application) : AndroidViewModel(appli
     private var pronounceOnCorrect = true
     private var pronounceOnStart = false
     private var selectedDifficulty = "BEGINNER"
+    private var autoCloseOnCorrect = false
+    private var sessionCombo = 0
 
     init {
         tts = TextToSpeech(context) { status ->
@@ -201,7 +236,10 @@ class LockScreenGameViewModel(application: Application) : AndroidViewModel(appli
             pronounceOnCorrect = learnPrefs.pronounceOnCorrect
             pronounceOnStart = learnPrefs.pronounceOnStart
             selectedDifficulty = learnPrefs.selectedDifficulty
+            autoCloseOnCorrect = lockPrefs.autoCloseOnCorrect
             soundManager.setSettings(learnPrefs.soundEnabled, learnPrefs.volume)
+
+            val stats = LockScreenManager.getStats(context)
 
             val allLists = LevelStorageHelper.loadUserLists(context)
             val candidateLists = allLists.filter { list ->
@@ -209,19 +247,32 @@ class LockScreenGameViewModel(application: Application) : AndroidViewModel(appli
                     (lockPrefs.selectedListName == "ALL" || list.name.trim() == lockPrefs.selectedListName.trim())
             }.ifEmpty { allLists.filter { it.words.isNotEmpty() } }
 
-            if (candidateLists.isEmpty()) {
+            val picked = LockScreenManager.pickWeightedWord(
+                context = context,
+                candidateLists = candidateLists,
+                smartReviewEnabled = lockPrefs.smartReviewEnabled
+            )
+
+            if (picked == null) {
                 _uiState.update {
-                    it.copy(isLoading = false, hasWord = false, coins = currencyManager.getCoins())
+                    it.copy(
+                        isLoading = false,
+                        hasWord = false,
+                        coins = currencyManager.getCoins(),
+                        comboCount = sessionCombo,
+                        weeklyWordsCount = stats.weeklyWordsCount
+                    )
                 }
                 return@launch
             }
 
-            val chosenList = candidateLists.random()
-            val chosenWordData = chosenList.words.random()
+            val (chosenList, chosenWordData) = picked
 
             val english = (chosenWordData.data[chosenList.englishKey] ?: "").trim()
             val arabic = (chosenWordData.data[chosenList.arabicKey] ?: "").trim()
             val definition = (chosenWordData.data[chosenList.definitionKey] ?: "").trim()
+            val example = (chosenWordData.data["example"] ?: chosenWordData.data["sentence"] ?: "").trim()
+            val isHard = LockScreenManager.isHardWord(context, english)
 
             val cleanSpellingTarget = english.uppercase().filter { it.isLetter() }
 
@@ -281,9 +332,14 @@ class LockScreenGameViewModel(application: Application) : AndroidViewModel(appli
                         hasWord = true,
                         mode = chosenMode,
                         listName = chosenList.name,
+                        rawEnglishWord = english,
                         englishWord = english,
                         arabicMeaning = arabic,
                         definition = definition,
+                        exampleSentence = example,
+                        isHardWord = isHard,
+                        comboCount = sessionCombo,
+                        weeklyWordsCount = stats.weeklyWordsCount,
                         options = options,
                         correctOption = correct,
                         coins = currencyManager.getCoins()
@@ -315,9 +371,14 @@ class LockScreenGameViewModel(application: Application) : AndroidViewModel(appli
                         hasWord = true,
                         mode = chosenMode,
                         listName = chosenList.name,
+                        rawEnglishWord = english,
                         englishWord = cleanSpellingTarget,
                         arabicMeaning = arabic,
                         definition = definition,
+                        exampleSentence = example,
+                        isHardWord = isHard,
+                        comboCount = sessionCombo,
+                        weeklyWordsCount = stats.weeklyWordsCount,
                         wordLength = cleanSpellingTarget.length,
                         userAnswer = List(cleanSpellingTarget.length) { "" },
                         shuffledLetters = shuffled,
@@ -337,9 +398,14 @@ class LockScreenGameViewModel(application: Application) : AndroidViewModel(appli
                         hasWord = true,
                         mode = LockGameMode.WORD_SEARCH,
                         listName = chosenList.name,
+                        rawEnglishWord = english,
                         englishWord = cleanSpellingTarget,
                         arabicMeaning = arabic,
                         definition = definition,
+                        exampleSentence = example,
+                        isHardWord = isHard,
+                        comboCount = sessionCombo,
+                        weeklyWordsCount = stats.weeklyWordsCount,
                         wordLength = cleanSpellingTarget.length,
                         wordSearchGridSize = gridSize,
                         wordSearchGrid = grid,
@@ -355,18 +421,44 @@ class LockScreenGameViewModel(application: Application) : AndroidViewModel(appli
                     val selectedPairs = distinctMatchingPairs.shuffled().take(4)
                     val leftList = selectedPairs.map { it.first to it.first }.shuffled()
                     val rightList = selectedPairs.map { it.first to it.second }.shuffled()
+                    val leadEn = selectedPairs.firstOrNull()?.first.orEmpty()
+                    val leadAr = selectedPairs.firstOrNull()?.second.orEmpty()
                     _uiState.value = LockScreenGameState(
                         isLoading = false,
                         hasWord = true,
                         mode = LockGameMode.MATCHING,
                         listName = chosenList.name,
-                        englishWord = selectedPairs.firstOrNull()?.first.orEmpty(),
+                        rawEnglishWord = leadEn,
+                        englishWord = leadEn,
+                        arabicMeaning = leadAr,
+                        isHardWord = LockScreenManager.isHardWord(context, leadEn),
+                        comboCount = sessionCombo,
+                        weeklyWordsCount = stats.weeklyWordsCount,
                         matchingLeftWords = leftList,
                         matchingRightMeanings = rightList,
                         coins = currencyManager.getCoins()
                     )
                 }
             }
+        }
+    }
+
+    fun toggleHardWord() {
+        val state = _uiState.value
+        val targetEn = state.rawEnglishWord.ifEmpty { state.englishWord }
+        if (targetEn.isEmpty()) return
+        val nowHard = LockScreenManager.toggleHardWord(
+            context = context,
+            englishWord = targetEn,
+            arabicMeaning = state.arabicMeaning,
+            definition = state.definition,
+            example = state.exampleSentence
+        )
+        _uiState.update {
+            it.copy(
+                isHardWord = nowHard,
+                feedbackMessage = if (nowHard) "تمت الإضافة إلى كلمات صعبة ★" else "تمت الإزالة من كلمات صعبة"
+            )
         }
     }
 
@@ -423,22 +515,25 @@ class LockScreenGameViewModel(application: Application) : AndroidViewModel(appli
         val formed = current.joinToString("") { (r, c) -> state.wordSearchGrid[r][c].toString() }
 
         if (current.toSet() == state.wordSearchTargetCells || formed == state.englishWord) {
-            handleCorrectAnswer(state.listName, state.englishWord, onAutoClose)
+            val reward = handleCorrectAnswer(state.listName, state.rawEnglishWord.ifEmpty { state.englishWord }, onAutoClose)
             _uiState.update {
                 it.copy(
                     wordSearchSelectedCells = current,
                     isAnswered = true,
                     isCorrect = true,
-                    coinsEarned = 5,
+                    coinsEarned = reward.first,
                     coins = currencyManager.getCoins(),
-                    feedbackMessage = "أحسنت! +5 عملات"
+                    comboCount = sessionCombo,
+                    weeklyWordsCount = reward.second,
+                    feedbackMessage = reward.third
                 )
             }
         } else if (current.size >= state.englishWord.length) {
-            soundManager.playWrong()
+            recordWrongAttempt(state.rawEnglishWord.ifEmpty { state.englishWord })
             _uiState.update {
                 it.copy(
                     wordSearchSelectedCells = emptyList(),
+                    comboCount = 0,
                     feedbackMessage = "ليست الكلمة المطلوبة، حاول مجدداً"
                 )
             }
@@ -487,7 +582,7 @@ class LockScreenGameViewModel(application: Application) : AndroidViewModel(appli
             val newMatched = state.matchingMatchedIds + leftId
             speak(leftId)
             if (newMatched.size == state.matchingLeftWords.size) {
-                handleCorrectAnswer(state.listName, leftId, onAutoClose)
+                val reward = handleCorrectAnswer(state.listName, leftId, onAutoClose)
                 _uiState.update {
                     it.copy(
                         matchingMatchedIds = newMatched,
@@ -496,9 +591,11 @@ class LockScreenGameViewModel(application: Application) : AndroidViewModel(appli
                         matchingWrongPair = null,
                         isAnswered = true,
                         isCorrect = true,
-                        coinsEarned = 5,
+                        coinsEarned = reward.first,
                         coins = currencyManager.getCoins(),
-                        feedbackMessage = "أحسنت! +5 عملات"
+                        comboCount = sessionCombo,
+                        weeklyWordsCount = reward.second,
+                        feedbackMessage = reward.third
                     )
                 }
             } else {
@@ -514,12 +611,13 @@ class LockScreenGameViewModel(application: Application) : AndroidViewModel(appli
                 }
             }
         } else {
-            soundManager.playWrong()
+            recordWrongAttempt(leftId)
             _uiState.update {
                 it.copy(
                     matchingSelectedLeft = null,
                     matchingSelectedRight = null,
                     matchingWrongPair = leftId to rightId,
+                    comboCount = 0,
                     feedbackMessage = "غير متطابق، حاول مجدداً"
                 )
             }
@@ -548,25 +646,29 @@ class LockScreenGameViewModel(application: Application) : AndroidViewModel(appli
         if (state.isAnswered) return
 
         val correct = option == state.correctOption
+        val targetWord = state.rawEnglishWord.ifEmpty { state.englishWord }
         if (correct) {
-            handleCorrectAnswer(state.listName, state.englishWord, onAutoClose)
+            val reward = handleCorrectAnswer(state.listName, targetWord, onAutoClose)
             _uiState.update {
                 it.copy(
                     selectedOption = option,
                     isAnswered = true,
                     isCorrect = true,
-                    coinsEarned = 5,
+                    coinsEarned = reward.first,
                     coins = currencyManager.getCoins(),
-                    feedbackMessage = "أحسنت! +5 عملات"
+                    comboCount = sessionCombo,
+                    weeklyWordsCount = reward.second,
+                    feedbackMessage = reward.third
                 )
             }
         } else {
-            soundManager.playWrong()
+            recordWrongAttempt(targetWord)
             _uiState.update {
                 it.copy(
                     selectedOption = option,
                     isAnswered = true,
                     isCorrect = false,
+                    comboCount = 0,
                     feedbackMessage = "الإجابة الصحيحة: ${state.correctOption}"
                 )
             }
@@ -688,43 +790,72 @@ class LockScreenGameViewModel(application: Application) : AndroidViewModel(appli
     private fun checkSpellingAnswer(answerList: List<String>, onAutoClose: () -> Unit) {
         val state = _uiState.value
         val typed = answerList.joinToString("")
+        val targetWord = state.rawEnglishWord.ifEmpty { state.englishWord }
         if (typed == state.englishWord) {
-            handleCorrectAnswer(state.listName, state.englishWord, onAutoClose)
+            val reward = handleCorrectAnswer(state.listName, targetWord, onAutoClose)
             _uiState.update {
                 it.copy(
                     isAnswered = true,
                     isCorrect = true,
-                    coinsEarned = 5,
+                    coinsEarned = reward.first,
                     coins = currencyManager.getCoins(),
-                    feedbackMessage = "أحسنت! +5 عملات"
+                    comboCount = sessionCombo,
+                    weeklyWordsCount = reward.second,
+                    feedbackMessage = reward.third
                 )
             }
         } else {
-            soundManager.playWrong()
+            recordWrongAttempt(targetWord)
             _uiState.update {
                 it.copy(
                     isCorrect = false,
+                    comboCount = 0,
                     feedbackMessage = "حاول مرة أخرى!"
                 )
             }
         }
     }
 
-    private fun handleCorrectAnswer(listName: String, word: String, onAutoClose: () -> Unit) {
+    private fun recordWrongAttempt(word: String) {
+        soundManager.playWrong()
+        sessionCombo = 0
+        LockScreenManager.recordWordAttempt(context, word, isCorrect = false)
+    }
+
+    private fun handleCorrectAnswer(
+        listName: String,
+        word: String,
+        onAutoClose: () -> Unit
+    ): Triple<Int, Int, String> {
         soundManager.playCorrect()
-        currencyManager.addCoins(5)
+        sessionCombo++
+        val hasComboBonus = sessionCombo >= 3 && sessionCombo % 3 == 0
+        val coinsEarned = if (hasComboBonus) 15 else 5
+        currencyManager.addCoins(coinsEarned)
         soundManager.playCoinReward()
         updateListLastAccess(context, listName)
         StreakManager.recordLearningActivity(context)
+        LockScreenManager.recordWordAttempt(context, word, isCorrect = true)
+        val stats = LockScreenManager.recordCorrectLearned(context, sessionCombo)
+
         if (pronounceOnCorrect && word.isNotEmpty()) {
             speak(word)
         }
 
         autoCloseJob?.cancel()
-        autoCloseJob = viewModelScope.launch {
-            delay(1800)
-            onAutoClose()
+        if (autoCloseOnCorrect) {
+            autoCloseJob = viewModelScope.launch {
+                delay(1800)
+                onAutoClose()
+            }
         }
+
+        val message = if (hasComboBonus) {
+            "سلسلة ×$sessionCombo! +$coinsEarned عملة 🔥"
+        } else {
+            "أحسنت! +$coinsEarned عملات"
+        }
+        return Triple(coinsEarned, stats.weeklyWordsCount, message)
     }
 
     fun cancelAutoClose() {
@@ -772,7 +903,8 @@ fun LockScreenGameRoot(
         onWordSearchCellClick = { r, c -> viewModel.onWordSearchCellClick(r, c, onClose) },
         onResetWordSearch = { viewModel.resetWordSearchSelection() },
         onMatchingLeftClick = { id -> viewModel.onMatchingLeftClick(id, onClose) },
-        onMatchingRightClick = { id -> viewModel.onMatchingRightClick(id, onClose) }
+        onMatchingRightClick = { id -> viewModel.onMatchingRightClick(id, onClose) },
+        onToggleHardWord = { viewModel.toggleHardWord() }
     )
 }
 
@@ -792,7 +924,8 @@ fun LockScreenGameContent(
     onWordSearchCellClick: (Int, Int) -> Unit,
     onResetWordSearch: () -> Unit,
     onMatchingLeftClick: (String) -> Unit,
-    onMatchingRightClick: (String) -> Unit
+    onMatchingRightClick: (String) -> Unit,
+    onToggleHardWord: () -> Unit
 ) {
     val primary = MaterialTheme.colorScheme.primary
     val bgBrush = Brush.verticalGradient(
@@ -857,7 +990,46 @@ fun LockScreenGameContent(
                     CoinsBox(coins = uiState.coins.toString())
                 }
 
-                Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(10.dp))
+
+                // Stats & Combo Mini Strip
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.14f))
+                    ) {
+                        Text(
+                            text = "هذا الأسبوع: ${uiState.weeklyWordsCount} كلمة",
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    if (uiState.comboCount >= 1) {
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = Color(0xFFFF9800).copy(alpha = 0.18f),
+                            border = BorderStroke(1.dp, Color(0xFFFF9800).copy(alpha = 0.5f))
+                        ) {
+                            Text(
+                                text = "🔥 سلسلة ×${uiState.comboCount}",
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color(0xFFE65100),
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
 
                 if (uiState.isLoading) {
                     Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
@@ -879,21 +1051,46 @@ fun LockScreenGameContent(
                         }
                     }
                 } else {
+                    var totalDragX by remember(uiState.rawEnglishWord, uiState.mode) { mutableFloatStateOf(0f) }
+
                     Column(
                         modifier = Modifier
                             .weight(1f)
-                            .verticalScroll(rememberScrollState()),
+                            .verticalScroll(rememberScrollState())
+                            .pointerInput(uiState.rawEnglishWord, uiState.mode) {
+                                detectHorizontalDragGestures(
+                                    onDragStart = { totalDragX = 0f },
+                                    onHorizontalDrag = { _, dragAmount ->
+                                        totalDragX += dragAmount
+                                    },
+                                    onDragEnd = {
+                                        if (kotlin.math.abs(totalDragX) > 120f) {
+                                            onNextRandomWord()
+                                        }
+                                        totalDragX = 0f
+                                    }
+                                )
+                            },
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center
                     ) {
-                        if (uiState.listName.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             Text(
-                                text = "من قائمة: ${uiState.listName}",
+                                text = if (uiState.listName.isNotEmpty()) "من قائمة: ${uiState.listName}" else "",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                            Spacer(modifier = Modifier.height(10.dp))
+                            Text(
+                                text = "← اسحب للتبديل →",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                            )
                         }
+                        Spacer(modifier = Modifier.height(8.dp))
 
                         // Question Card
                         ElevatedCard(
@@ -902,10 +1099,11 @@ fun LockScreenGameContent(
                             colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surface),
                             elevation = CardDefaults.elevatedCardElevation(defaultElevation = 4.dp)
                         ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(24.dp),
+                            Box(modifier = Modifier.fillMaxWidth()) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(24.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally
                             ) {
                                 when (uiState.mode) {
@@ -1042,6 +1240,31 @@ fun LockScreenGameContent(
                                                 color = primary
                                             )
                                         )
+                                    }
+                                }
+                            }
+                                // Star / Hard-Word Toggle
+                                if (uiState.mode != LockGameMode.MATCHING) {
+                                    IconButton(
+                                        onClick = onToggleHardWord,
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .padding(8.dp)
+                                    ) {
+                                        if (uiState.isHardWord) {
+                                            Icon(
+                                                imageVector = Icons.Filled.Star,
+                                                contentDescription = "حفظ في كلمات صعبة",
+                                                tint = BrandYellow
+                                            )
+                                        } else {
+                                            Icon(
+                                                painter = painterResource(id = R.drawable.ic_star_outline),
+                                                contentDescription = "حفظ في كلمات صعبة",
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(22.dp)
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -1311,23 +1534,66 @@ fun LockScreenGameContent(
                             enter = fadeIn(),
                             exit = fadeOut()
                         ) {
+                            val isNeutralInfo = uiState.isCorrect == null && !uiState.isAnswered
                             val isWin = uiState.isCorrect == true
                             Surface(
                                 shape = RoundedCornerShape(16.dp),
-                                color = if (isWin) Color(0xFF4CAF50).copy(alpha = 0.15f) else Color(0xFFF44336).copy(alpha = 0.15f),
+                                color = when {
+                                    isNeutralInfo -> primary.copy(alpha = 0.12f)
+                                    isWin -> Color(0xFF4CAF50).copy(alpha = 0.15f)
+                                    else -> Color(0xFFF44336).copy(alpha = 0.15f)
+                                },
                                 border = BorderStroke(
                                     1.dp,
-                                    if (isWin) Color(0xFF4CAF50) else Color(0xFFF44336)
+                                    when {
+                                        isNeutralInfo -> primary
+                                        isWin -> Color(0xFF4CAF50)
+                                        else -> Color(0xFFF44336)
+                                    }
                                 ),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Text(
                                     text = uiState.feedbackMessage.orEmpty(),
                                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                                    color = if (isWin) Color(0xFF2E7D32) else Color(0xFFC62828),
+                                    color = when {
+                                        isNeutralInfo -> primary
+                                        isWin -> Color(0xFF2E7D32)
+                                        else -> Color(0xFFC62828)
+                                    },
                                     fontWeight = FontWeight.Bold,
                                     textAlign = TextAlign.Center
                                 )
+                            }
+                        }
+
+                        // Context Example / Definition Box shown after answering
+                        val contextText = uiState.exampleSentence.ifEmpty {
+                            if (uiState.mode != LockGameMode.DEFINITION) uiState.definition else ""
+                        }
+                        if (uiState.isAnswered && contextText.isNotEmpty() && uiState.mode != LockGameMode.MATCHING) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(12.dp)) {
+                                    Text(
+                                        text = if (uiState.exampleSentence.isNotEmpty()) "مثال في جملة:" else "توضيح:",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = primary,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                        Text(
+                                            text = contextText,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -1346,7 +1612,10 @@ fun LockScreenGameContent(
                                 .height(50.dp),
                             shape = RoundedCornerShape(16.dp)
                         ) {
-                            Text("تخطي وإغلاق", fontWeight = FontWeight.Bold)
+                            Text(
+                                text = if (uiState.isAnswered) "إغلاق" else "تخطي وإغلاق",
+                                fontWeight = FontWeight.Bold
+                            )
                         }
 
                         Button(
@@ -1357,7 +1626,10 @@ fun LockScreenGameContent(
                             shape = RoundedCornerShape(16.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = primary)
                         ) {
-                            Text("كلمة أخرى", fontWeight = FontWeight.Bold)
+                            Text(
+                                text = if (uiState.isAnswered) "كلمة إضافية (+5)" else "كلمة أخرى",
+                                fontWeight = FontWeight.Bold
+                            )
                         }
                     }
                 }

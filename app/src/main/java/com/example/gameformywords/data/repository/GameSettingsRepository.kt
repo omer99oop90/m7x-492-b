@@ -43,6 +43,12 @@ class GameSettingsRepository(private val context: Context) {
         val LOCK_SCREEN_GAME_ENABLED = booleanPreferencesKey("lock_screen_game_enabled")
         val LOCK_SCREEN_SELECTED_LIST = stringPreferencesKey("lock_screen_selected_list")
         val LOCK_SCREEN_GAME_TYPES = stringSetPreferencesKey("lock_screen_game_types")
+        val LOCK_SCREEN_COOLDOWN_MINUTES = intPreferencesKey("lock_screen_cooldown_minutes")
+        val LOCK_SCREEN_DAILY_MAX = intPreferencesKey("lock_screen_daily_max")
+        val LOCK_SCREEN_QUIET_HOURS = booleanPreferencesKey("lock_screen_quiet_hours")
+        val LOCK_SCREEN_AUTO_DISMISS_UNLOCK = booleanPreferencesKey("lock_screen_auto_dismiss_unlock")
+        val LOCK_SCREEN_AUTO_CLOSE_CORRECT = booleanPreferencesKey("lock_screen_auto_close_correct")
+        val LOCK_SCREEN_SMART_REVIEW = booleanPreferencesKey("lock_screen_smart_review")
     }
 
     val settingsFlow: Flow<GameNavigationSettings> = context.dataStore.data.map { preferences ->
@@ -148,7 +154,13 @@ class GameSettingsRepository(private val context: Context) {
         LockScreenGamePreferences(
             enabled = preferences[PreferencesKeys.LOCK_SCREEN_GAME_ENABLED] ?: false,
             selectedListName = preferences[PreferencesKeys.LOCK_SCREEN_SELECTED_LIST] ?: "ALL",
-            allowedGameTypes = if (storedTypes.isNullOrEmpty()) defaultTypes else storedTypes
+            allowedGameTypes = if (storedTypes.isNullOrEmpty()) defaultTypes else storedTypes,
+            cooldownMinutes = preferences[PreferencesKeys.LOCK_SCREEN_COOLDOWN_MINUTES] ?: 0,
+            dailyMaxCount = preferences[PreferencesKeys.LOCK_SCREEN_DAILY_MAX] ?: 0,
+            quietHoursEnabled = preferences[PreferencesKeys.LOCK_SCREEN_QUIET_HOURS] ?: false,
+            autoDismissOnUnlock = preferences[PreferencesKeys.LOCK_SCREEN_AUTO_DISMISS_UNLOCK] ?: true,
+            autoCloseOnCorrect = preferences[PreferencesKeys.LOCK_SCREEN_AUTO_CLOSE_CORRECT] ?: false,
+            smartReviewEnabled = preferences[PreferencesKeys.LOCK_SCREEN_SMART_REVIEW] ?: true
         )
     }
 
@@ -157,6 +169,12 @@ class GameSettingsRepository(private val context: Context) {
             preferences[PreferencesKeys.LOCK_SCREEN_GAME_ENABLED] = prefs.enabled
             preferences[PreferencesKeys.LOCK_SCREEN_SELECTED_LIST] = prefs.selectedListName
             preferences[PreferencesKeys.LOCK_SCREEN_GAME_TYPES] = prefs.allowedGameTypes
+            preferences[PreferencesKeys.LOCK_SCREEN_COOLDOWN_MINUTES] = prefs.cooldownMinutes
+            preferences[PreferencesKeys.LOCK_SCREEN_DAILY_MAX] = prefs.dailyMaxCount
+            preferences[PreferencesKeys.LOCK_SCREEN_QUIET_HOURS] = prefs.quietHoursEnabled
+            preferences[PreferencesKeys.LOCK_SCREEN_AUTO_DISMISS_UNLOCK] = prefs.autoDismissOnUnlock
+            preferences[PreferencesKeys.LOCK_SCREEN_AUTO_CLOSE_CORRECT] = prefs.autoCloseOnCorrect
+            preferences[PreferencesKeys.LOCK_SCREEN_SMART_REVIEW] = prefs.smartReviewEnabled
         }
     }
 

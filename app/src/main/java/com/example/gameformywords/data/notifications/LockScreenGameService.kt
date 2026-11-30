@@ -21,6 +21,7 @@ import com.example.gameformywords.R
 import com.example.gameformywords.data.repository.GameSettingsRepository
 import com.example.gameformywords.ui.screens.LockScreenGameActivity
 import com.example.gameformywords.ui.utils.LevelStorageHelper
+import com.example.gameformywords.ui.utils.LockScreenManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -48,6 +49,14 @@ class LockScreenGameService : Service() {
                 Intent.ACTION_USER_PRESENT -> {
                     val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                     nm?.cancel(LOCK_GAME_NOTIFICATION_ID)
+                    serviceScope.launch {
+                        val prefs = GameSettingsRepository(applicationContext).lockScreenPreferencesFlow.first()
+                        if (prefs.autoDismissOnUnlock) {
+                            withContext(Dispatchers.Main) {
+                                LockScreenGameActivity.dismissIfUnlocked()
+                            }
+                        }
+                    }
                     return
                 }
                 Intent.ACTION_SCREEN_ON -> Unit
@@ -67,6 +76,10 @@ class LockScreenGameService : Service() {
                     return@launch
                 }
 
+                if (!LockScreenManager.canLaunchNow(applicationContext, prefs)) {
+                    return@launch
+                }
+
                 val hasWords = LevelStorageHelper.loadUserLists(applicationContext).any { list ->
                     (prefs.selectedListName == "ALL" || list.name.trim() == prefs.selectedListName.trim()) &&
                         list.words.isNotEmpty()
@@ -74,6 +87,7 @@ class LockScreenGameService : Service() {
                 if (!hasWords) return@launch
 
                 lastLaunchTimeMs = System.currentTimeMillis()
+                LockScreenManager.recordLaunch(applicationContext)
                 withContext(Dispatchers.Main) {
                     launchLockScreenGame(applicationContext)
                 }

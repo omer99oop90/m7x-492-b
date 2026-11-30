@@ -1,8 +1,11 @@
 package com.example.gameformywords.ui.screens
 
+import android.app.NotificationManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import android.provider.Settings
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
@@ -50,6 +53,7 @@ import com.example.gameformywords.ui.components.PronunciationSection
 import com.example.gameformywords.ui.components.SoundSection
 import com.example.gameformywords.ui.theme.*
 import com.example.gameformywords.ui.utils.LevelStorageHelper
+import com.example.gameformywords.ui.utils.LockScreenManager
 import com.example.gameformywords.ui.viewmodels.ProfileViewModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -164,7 +168,12 @@ fun ProfileScreenContent(
                         ProfileMenuItemData(
                             R.drawable.ic_lock,
                             "لعبة شاشة القفل",
-                            if (lockScreenPreferences.enabled) "مفعّلة • كلمة عشوائية واحدة" else "معطّلة • سؤال سريع عند فتح الشاشة",
+                            if (lockScreenPreferences.enabled) {
+                                val lsStats = LockScreenManager.getStats(context)
+                                "مفعّلة • هذا الأسبوع: ${lsStats.weeklyWordsCount} كلمة"
+                            } else {
+                                "معطّلة • سؤال سريع عند فتح الشاشة"
+                            },
                             onClick = { showLockScreenSettings = true }
                         )
                     )
@@ -1375,9 +1384,31 @@ fun LockScreenGameSettingsContent(
     var enabled by remember { mutableStateOf(initialPreferences.enabled) }
     var selectedListName by remember { mutableStateOf(initialPreferences.selectedListName) }
     var allowedGameTypes by remember { mutableStateOf(initialPreferences.allowedGameTypes) }
+    var cooldownMinutes by remember { mutableIntStateOf(initialPreferences.cooldownMinutes) }
+    var dailyMaxCount by remember { mutableIntStateOf(initialPreferences.dailyMaxCount) }
+    var quietHoursEnabled by remember { mutableStateOf(initialPreferences.quietHoursEnabled) }
+    var autoDismissOnUnlock by remember { mutableStateOf(initialPreferences.autoDismissOnUnlock) }
+    var autoCloseOnCorrect by remember { mutableStateOf(initialPreferences.autoCloseOnCorrect) }
+    var smartReviewEnabled by remember { mutableStateOf(initialPreferences.smartReviewEnabled) }
+
+    fun checkFullScreenIntent(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return true
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        return nm?.canUseFullScreenIntent() ?: true
+    }
+
+    fun checkIgnoringBatteryOpt(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        return pm?.isIgnoringBatteryOptimizations(context.packageName) ?: true
+    }
+
     var canDrawOverlays by remember {
         mutableStateOf(Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context))
     }
+    var canUseFullScreenIntent by remember { mutableStateOf(checkFullScreenIntent()) }
+    var isIgnoringBatteryOpt by remember { mutableStateOf(checkIgnoringBatteryOpt()) }
+    var lockStats by remember { mutableStateOf(LockScreenManager.getStats(context)) }
 
     val availableLists = remember {
         LevelStorageHelper.loadUserLists(context).filter { it.words.isNotEmpty() }.map { it.name }
@@ -1387,6 +1418,9 @@ fun LockScreenGameSettingsContent(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 canDrawOverlays = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
+                canUseFullScreenIntent = checkFullScreenIntent()
+                isIgnoringBatteryOpt = checkIgnoringBatteryOpt()
+                lockStats = LockScreenManager.getStats(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -1398,13 +1432,25 @@ fun LockScreenGameSettingsContent(
     fun emitUpdate(
         newEnabled: Boolean = enabled,
         newList: String = selectedListName,
-        newTypes: Set<String> = allowedGameTypes
+        newTypes: Set<String> = allowedGameTypes,
+        newCooldown: Int = cooldownMinutes,
+        newDailyMax: Int = dailyMaxCount,
+        newQuietHours: Boolean = quietHoursEnabled,
+        newAutoDismissUnlock: Boolean = autoDismissOnUnlock,
+        newAutoCloseCorrect: Boolean = autoCloseOnCorrect,
+        newSmartReview: Boolean = smartReviewEnabled
     ) {
         onSave(
             LockScreenGamePreferences(
                 enabled = newEnabled,
                 selectedListName = newList,
-                allowedGameTypes = newTypes
+                allowedGameTypes = newTypes,
+                cooldownMinutes = newCooldown,
+                dailyMaxCount = newDailyMax,
+                quietHoursEnabled = newQuietHours,
+                autoDismissOnUnlock = newAutoDismissUnlock,
+                autoCloseOnCorrect = newAutoCloseCorrect,
+                smartReviewEnabled = newSmartReview
             )
         )
     }
@@ -1425,11 +1471,66 @@ fun LockScreenGameSettingsContent(
                 .weight(1f)
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(20.dp)
+            verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
+            // Lock screen statistics summary
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.08f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.2f))
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 12.dp, horizontal = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            text = "${lockStats.weeklyWordsCount}",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = "هذا الأسبوع",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            text = "${lockStats.totalWordsLearned}",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = "إجمالي الكلمات",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            text = "×${lockStats.bestCombo}",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = Color(0xFFE65100)
+                        )
+                        Text(
+                            text = "أفضل سلسلة",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
             NotificationToggleItem(
                 title = "تفعيل لعبة شاشة القفل",
-                subtitle = "عرض لعبة عشوائية لكلمة واحدة عند فتح الشاشة",
+                subtitle = "عرض لعبة عشوائية عند إضاءة شاشة القفل",
                 icon = R.drawable.ic_lock,
                 checked = enabled,
                 onCheckedChange = { isChecked ->
@@ -1474,6 +1575,84 @@ fun LockScreenGameSettingsContent(
                             colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
                         ) {
                             Text("منح الإذن الآن", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+
+            if (enabled && !canUseFullScreenIntent && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    color = BrandYellow.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, BrandYellow.copy(alpha = 0.5f))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "إذن إشعارات ملء الشاشة (أندرويد 14+)",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                        )
+                        Text(
+                            text = "يُنصح بتفعيل هذا الإذن لضمان ظهور اللعبة على شاشة القفل حتى في حال تقييد العرض المنبثق.",
+                            style = MaterialTheme.typography.bodySmall.copy(color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        )
+                        Button(
+                            onClick = {
+                                try {
+                                    val intent = Intent(
+                                        Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
+                                        Uri.parse("package:${context.packageName}")
+                                    )
+                                    context.startActivity(intent)
+                                } catch (_: Exception) {}
+                            },
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text("فتح إعدادات الإشعارات", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+
+            if (enabled && !isIgnoringBatteryOpt && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "استثناء تحسين البطارية",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                        )
+                        Text(
+                            text = "لضمان عدم إيقاف النظام لميزة شاشة القفل في الخلفية (خصوصاً على أجهزة سامسونج وشاومي)، استثنِ التطبيق من تحسين البطارية.",
+                            style = MaterialTheme.typography.bodySmall.copy(color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                try {
+                                    val intent = Intent(
+                                        Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                        Uri.parse("package:${context.packageName}")
+                                    )
+                                    context.startActivity(intent)
+                                } catch (_: Exception) {
+                                    try {
+                                        context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                                    } catch (_: Exception) {}
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text("استثناء التطبيق الآن", fontWeight = FontWeight.Bold)
                         }
                     }
                 }
@@ -1548,10 +1727,105 @@ fun LockScreenGameSettingsContent(
                 }
             }
 
+            // Cooldown interval
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "الفاصل الزمني بين الظهور",
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                )
+                val cooldownOptions = listOf(0 to "كل مرة", 15 to "15 دقيقة", 30 to "30 دقيقة", 60 to "ساعة")
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    cooldownOptions.forEach { (mins, label) ->
+                        FilterChip(
+                            selected = cooldownMinutes == mins,
+                            onClick = {
+                                cooldownMinutes = mins
+                                emitUpdate(newCooldown = mins)
+                            },
+                            label = { Text(label) }
+                        )
+                    }
+                }
+            }
+
+            // Daily limit
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "الحد الأقصى للظهور يومياً",
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                )
+                val limitOptions = listOf(0 to "بلا حد", 5 to "5 مرات", 10 to "10 مرات", 20 to "20 مرة")
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    limitOptions.forEach { (limit, label) ->
+                        FilterChip(
+                            selected = dailyMaxCount == limit,
+                            onClick = {
+                                dailyMaxCount = limit
+                                emitUpdate(newDailyMax = limit)
+                            },
+                            label = { Text(label) }
+                        )
+                    }
+                }
+            }
+
+            // Smart toggles
+            NotificationToggleItem(
+                title = "التكرار المتباعد الذكي",
+                subtitle = "إعطاء أولوية للكلمات الصعبة والتي أخطأت بها",
+                icon = R.drawable.ic_star_outline,
+                checked = smartReviewEnabled,
+                onCheckedChange = {
+                    smartReviewEnabled = it
+                    emitUpdate(newSmartReview = it)
+                }
+            )
+
+            NotificationToggleItem(
+                title = "إغلاق تلقائي عند فتح القفل",
+                subtitle = "إخفاء اللعبة فور فتح قفل الهاتف للوصول السريع",
+                icon = R.drawable.ic_lock,
+                checked = autoDismissOnUnlock,
+                onCheckedChange = {
+                    autoDismissOnUnlock = it
+                    emitUpdate(newAutoDismissUnlock = it)
+                }
+            )
+
+            NotificationToggleItem(
+                title = "إغلاق تلقائي بعد الإجابة الصحيحة",
+                subtitle = "عند الإيقاف يظهر زر «كلمة إضافية» للمتابعة",
+                icon = R.drawable.ic_game_edu,
+                checked = autoCloseOnCorrect,
+                onCheckedChange = {
+                    autoCloseOnCorrect = it
+                    emitUpdate(newAutoCloseCorrect = it)
+                }
+            )
+
+            NotificationToggleItem(
+                title = "ساعات الهدوء الليلية",
+                subtitle = "إيقاف الظهور تلقائياً من 11 مساءً إلى 7 صباحاً",
+                icon = R.drawable.ic_moon,
+                checked = quietHoursEnabled,
+                onCheckedChange = {
+                    quietHoursEnabled = it
+                    emitUpdate(newQuietHours = it)
+                }
+            )
+
             // Test now button
             Button(
                 onClick = {
-                    val intent = Intent(context, LockScreenGameActivity::class.java)
+                    val intent = Intent(context, LockScreenGameActivity::class.java).apply {
+                        putExtra(LockScreenGameActivity.EXTRA_IS_TEST_LAUNCH, true)
+                    }
                     context.startActivity(intent)
                 },
                 modifier = Modifier
